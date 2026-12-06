@@ -130,7 +130,7 @@ func (b *Bot) handleMessage(msg *events.Message) {
 	text := extractText(msg.Message)
 	cmd, err := ParseCommand(text, b.maxDurationSec)
 	if err != nil {
-		b.replyText(msg.Info.Chat, formatCommandError(err, b.maxDurationSec))
+		b.replyText(msg.Info.Chat, formatCommandError(err, cmd.Lang, b.maxDurationSec))
 		return
 	}
 
@@ -138,23 +138,18 @@ func (b *Bot) handleMessage(msg *events.Message) {
 	case ActionNone:
 		return
 	case ActionHelp:
-		b.replyText(msg.Info.Chat, fmt.Sprintf(
-			"Envie um vídeo com a legenda *!som* ou *!som 0:05-0:10* (máx. %ds).\nExemplo com link: *!som 0:42-0:47 https://...*",
-			b.maxDurationSec,
-		))
+		b.replyText(msg.Info.Chat, formatHelpMessage(cmd.Lang, b.maxDurationSec))
 	case ActionSoundSticker:
 		b.logger.Info("sound sticker command received",
 			"sender", msg.Info.Sender.User,
+			"lang", cmd.Lang,
 			"start", cmd.Start.String(),
 			"duration", cmd.Duration.String(),
 			"has_video", msg.Message.GetVideoMessage() != nil,
 			"has_url", cmd.URL != "",
 		)
 		// Phase 2 will enqueue this into the bounded ffmpeg worker pool.
-		b.replyText(msg.Info.Chat, fmt.Sprintf(
-			"Pedido recebido (%s, duração %s). O pipeline de mídia entra na Fase 2!",
-			cmd.Start, cmd.Duration,
-		))
+		b.replyText(msg.Info.Chat, formatAckMessage(cmd.Lang, cmd.Start, cmd.Duration))
 	}
 }
 
@@ -186,15 +181,65 @@ func extractText(m *waE2E.Message) string {
 	return ""
 }
 
-func formatCommandError(err error, maxDurationSec int) string {
+func formatHelpMessage(lang Lang, maxDurationSec int) string {
+	switch lang {
+	case LangEN:
+		return fmt.Sprintf("Send a video with caption *!sound* or *!sound 0:05-0:10* (max %ds).\nWith a link: *!sound 0:42-0:47 https://...*", maxDurationSec)
+	case LangES:
+		return fmt.Sprintf("Envía un video con el texto *!sonido* o *!sonido 0:05-0:10* (máx. %ds).\nCon enlace: *!sonido 0:42-0:47 https://...*", maxDurationSec)
+	default:
+		return fmt.Sprintf("Envie um vídeo com a legenda *!som* ou *!som 0:05-0:10* (máx. %ds).\nExemplo com link: *!som 0:42-0:47 https://...*", maxDurationSec)
+	}
+}
+
+func formatAckMessage(lang Lang, start, dur time.Duration) string {
+	switch lang {
+	case LangEN:
+		return fmt.Sprintf("Request received (%s, duration %s). Media pipeline arrives in Phase 2!", start, dur)
+	case LangES:
+		return fmt.Sprintf("Solicitud recibida (%s, duración %s). ¡El pipeline de medios llega en la Fase 2!", start, dur)
+	default:
+		return fmt.Sprintf("Pedido recebido (%s, duração %s). O pipeline de mídia entra na Fase 2!", start, dur)
+	}
+}
+
+func formatCommandError(err error, lang Lang, maxDurationSec int) string {
 	switch {
 	case errors.Is(err, ErrDurationExceeded):
-		return fmt.Sprintf("Trecho muito longo! O limite máximo é de %d segundos.", maxDurationSec)
+		switch lang {
+		case LangEN:
+			return fmt.Sprintf("Clip is too long! Maximum duration is %d seconds.", maxDurationSec)
+		case LangES:
+			return fmt.Sprintf("¡El tramo es demasiado largo! El límite máximo es de %d segundos.", maxDurationSec)
+		default:
+			return fmt.Sprintf("Trecho muito longo! O limite máximo é de %d segundos.", maxDurationSec)
+		}
 	case errors.Is(err, ErrInvalidRange):
-		return "Intervalo inválido. Use o formato início-fim, ex.: *!som 0:10-0:15*."
+		switch lang {
+		case LangEN:
+			return "Invalid range. Use start-end format, e.g. *!sound 0:10-0:15*."
+		case LangES:
+			return "Rango inválido. Usa el formato inicio-fin, ej.: *!sonido 0:10-0:15*."
+		default:
+			return "Intervalo inválido. Use o formato início-fim, ex.: *!som 0:10-0:15*."
+		}
 	case errors.Is(err, ErrInvalidTimestamp):
-		return "Tempo inválido. Use segundos ou mm:ss, ex.: *!som 0:42* ou *!som 0:42-0:47*."
+		switch lang {
+		case LangEN:
+			return "Invalid timestamp. Use seconds or mm:ss, e.g. *!sound 0:42* or *!sound 0:42-0:47*."
+		case LangES:
+			return "Tiempo inválido. Usa segundos o mm:ss, ej.: *!sonido 0:42* o *!sonido 0:42-0:47*."
+		default:
+			return "Tempo inválido. Use segundos ou mm:ss, ex.: *!som 0:42* ou *!som 0:42-0:47*."
+		}
 	default:
-		return "Comando inválido. Envie *!ajuda* para ver exemplos."
+		switch lang {
+		case LangEN:
+			return "Invalid command. Send *!help* for examples."
+		case LangES:
+			return "Comando inválido. Envía *!ayuda* para ver ejemplos."
+		default:
+			return "Comando inválido. Envie *!ajuda* para ver exemplos."
+		}
 	}
 }

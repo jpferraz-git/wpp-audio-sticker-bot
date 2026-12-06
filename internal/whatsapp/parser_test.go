@@ -21,25 +21,46 @@ func TestParseCommand(t *testing.T) {
 			want:  Command{Action: ActionNone},
 		},
 		{
-			name:  "help command",
+			name:  "help command PT",
 			input: "!ajuda",
-			want:  Command{Action: ActionHelp},
+			want:  Command{Action: ActionHelp, Lang: LangPT},
+		},
+		{
+			name:  "help command EN",
+			input: "!help",
+			want:  Command{Action: ActionHelp, Lang: LangEN},
+		},
+		{
+			name:  "help command ES",
+			input: "!ayuda",
+			want:  Command{Action: ActionHelp, Lang: LangES},
 		},
 		{
 			name:  "bare som command uses defaults",
 			input: "!som",
-			want:  Command{Action: ActionSoundSticker, Start: 0, Duration: 10 * time.Second},
+			want:  Command{Action: ActionSoundSticker, Lang: LangPT, Start: 0, Duration: 10 * time.Second},
+		},
+		{
+			name:  "english sound command with range",
+			input: "!sound 0:10-0:15",
+			want:  Command{Action: ActionSoundSticker, Lang: LangEN, Start: 10 * time.Second, Duration: 5 * time.Second, HasRange: true},
+		},
+		{
+			name:  "spanish sonido command with start",
+			input: "!sonido 0:20",
+			want:  Command{Action: ActionSoundSticker, Lang: LangES, Start: 20 * time.Second, Duration: 10 * time.Second, HasRange: true},
 		},
 		{
 			name:  "som with start timestamp in mm:ss",
 			input: "!som 0:42",
-			want:  Command{Action: ActionSoundSticker, Start: 42 * time.Second, Duration: 10 * time.Second, HasRange: true},
+			want:  Command{Action: ActionSoundSticker, Lang: LangPT, Start: 42 * time.Second, Duration: 10 * time.Second, HasRange: true},
 		},
 		{
 			name:  "som with range and URL",
 			input: "!som 0:42-0:47 https://youtube.com/watch?v=abc",
 			want: Command{
 				Action:   ActionSoundSticker,
+				Lang:     LangPT,
 				Start:    42 * time.Second,
 				Duration: 5 * time.Second,
 				HasRange: true,
@@ -51,6 +72,7 @@ func TestParseCommand(t *testing.T) {
 			input: "!FS 1:00:00-1:00:08",
 			want: Command{
 				Action:   ActionSoundSticker,
+				Lang:     LangPT,
 				Start:    time.Hour,
 				Duration: 8 * time.Second,
 				HasRange: true,

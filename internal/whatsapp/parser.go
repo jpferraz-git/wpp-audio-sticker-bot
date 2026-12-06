@@ -28,35 +28,58 @@ const (
 	ActionHelp
 )
 
+// Lang identifies the reply language inferred from the command alias.
+type Lang string
+
+const (
+	LangPT Lang = "pt"
+	LangEN Lang = "en"
+	LangES Lang = "es"
+)
+
 // Command holds a validated user command parsed from a DM text or video caption.
 type Command struct {
 	Action   Action
+	Lang     Lang
 	Start    time.Duration
 	Duration time.Duration
 	HasRange bool
 	URL      string
 }
 
-// ParseCommand parses commands like "!som", "!som 0:42", "!som 0:42-0:47 <url>", or "!ajuda".
-// Non-command messages return ActionNone with a nil error so the caller can ignore or guide the user.
+// ParseCommand parses commands in PT/EN/ES (e.g. "!som", "!sound", "!sonido", "!ajuda", "!help", "!ayuda").
+// Non-command messages return ActionNone with a nil error so the caller can ignore them.
 func ParseCommand(raw string, maxDurationSec int) (Command, error) {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
 		return Command{Action: ActionNone}, nil
 	}
 
-	trigger := strings.ToLower(fields[0])
-	switch trigger {
-	case "!ajuda", "!menu", "!help":
-		return Command{Action: ActionHelp}, nil
-	case "!som", "!fs":
-		// handled below
+	var (
+		action Action
+		lang   Lang
+	)
+
+	switch strings.ToLower(fields[0]) {
+	case "!ajuda", "!menu":
+		return Command{Action: ActionHelp, Lang: LangPT}, nil
+	case "!help":
+		return Command{Action: ActionHelp, Lang: LangEN}, nil
+	case "!ayuda":
+		return Command{Action: ActionHelp, Lang: LangES}, nil
+	case "!som", "!fs", "!audio", "!áudio":
+		action, lang = ActionSoundSticker, LangPT
+	case "!sound", "!snd":
+		action, lang = ActionSoundSticker, LangEN
+	case "!sonido", "!son":
+		action, lang = ActionSoundSticker, LangES
 	default:
 		return Command{Action: ActionNone}, nil
 	}
 
 	cmd := Command{
-		Action:   ActionSoundSticker,
+		Action:   action,
+		Lang:     lang,
 		Start:    0,
 		Duration: time.Duration(maxDurationSec) * time.Second,
 	}
@@ -72,7 +95,8 @@ func ParseCommand(raw string, maxDurationSec int) (Command, error) {
 		// Parse time token: either "start-end" or "start".
 		start, dur, err := parseTimeSpec(tok, maxDurationSec)
 		if err != nil {
-			return Command{}, err
+			// Return cmd.Lang even on error so the caller can reply in the user's language.
+			return Command{Lang: lang}, err
 		}
 		cmd.Start = start
 		cmd.Duration = dur
