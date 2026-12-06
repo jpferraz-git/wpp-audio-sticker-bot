@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/config"
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/whatsapp"
 )
 
 func main() {
@@ -41,6 +45,26 @@ func run() error {
 		return fmt.Errorf("check dependencies: %w", err)
 	}
 
-	logger.Info("phase 0 bootstrap complete; ready for whatsapp transport wiring")
+	// Cancel root context cleanly on Ctrl+C (SIGINT) or container stop (SIGTERM).
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	bot, err := whatsapp.NewBot(ctx, cfg.DBPath, cfg.MaxDurationSec, logger)
+	if err != nil {
+		return fmt.Errorf("init whatsapp bot: %w", err)
+	}
+	defer func() {
+		if closeErr := bot.Close(); closeErr != nil {
+			logger.Error("failed to close whatsapp bot cleanly", "error", closeErr)
+		}
+	}()
+
+	if err := bot.Connect(ctx); err != nil {
+		return fmt.Errorf("connect whatsapp bot: %w", err)
+	}
+
+	logger.Info("bot is running; press Ctrl+C to shut down gracefully")
+	<-ctx.Done()
+	logger.Info("shutdown signal received; closing connections")
 	return nil
 }
