@@ -2,16 +2,13 @@ package whatsapp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/media"
-	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/web"
-	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/worker"
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -28,16 +25,6 @@ const (
 	maxMessageAge = 5 * time.Minute
 )
 
-// JobEnqueuer is a minimal interface decoupling WhatsApp ingestion from the concrete worker pool.
-type JobEnqueuer interface {
-	Enqueue(job worker.Job) error
-}
-
-// TokenConsumer claims single-use video clips uploaded via the Web UI.
-type TokenConsumer interface {
-	Consume(code string) (web.PendingClip, bool)
-}
-
 // Bot wraps a whatsmeow client, its SQLite session container, and the bounded media queue.
 type Bot struct {
 	client         *whatsmeow.Client
@@ -45,8 +32,8 @@ type Bot struct {
 	logger         *slog.Logger
 	maxDurationSec int
 	maxVideoBytes  uint64
-	queue          JobEnqueuer
-	tokens         TokenConsumer
+	queue          domain.JobEnqueuer
+	tokens         domain.TokenConsumer
 }
 
 // NewBot opens the pure-Go SQLite session store (with WAL + busy_timeout) and prepares the WhatsApp client.
@@ -86,12 +73,12 @@ func NewBot(ctx context.Context, dbPath string, maxVideoMB, maxDurationSec int, 
 }
 
 // SetQueue attaches the worker pool used to process incoming media jobs asynchronously.
-func (b *Bot) SetQueue(q JobEnqueuer) {
+func (b *Bot) SetQueue(q domain.JobEnqueuer) {
 	b.queue = q
 }
 
 // SetTokenStore attaches the single-use Web UI token store for wa.me claim codes.
-func (b *Bot) SetTokenStore(ts TokenConsumer) {
+func (b *Bot) SetTokenStore(ts domain.TokenConsumer) {
 	b.tokens = ts
 }
 
@@ -135,7 +122,7 @@ func (b *Bot) Close() error {
 }
 
 // SendResult uploads WebP + Ogg/Opus in parallel and delivers a native WhatsApp sound sticker.
-func (b *Bot) SendResult(ctx context.Context, job worker.Job, res media.Result) error {
+func (b *Bot) SendResult(ctx context.Context, job domain.Job, res domain.MediaResult) error {
 	chat, err := types.ParseJID(job.ChatID)
 	if err != nil {
 		return fmt.Errorf("parse chat jid %q: %w", job.ChatID, err)
@@ -194,13 +181,13 @@ func (b *Bot) SendResult(ctx context.Context, job worker.Job, res media.Result) 
 }
 
 // SendError translates internal conversion errors into user-friendly localized replies.
-func (b *Bot) SendError(ctx context.Context, job worker.Job, err error) {
+func (b *Bot) SendError(ctx context.Context, job domain.Job, err error) {
 	chat, parseErr := types.ParseJID(job.ChatID)
 	if parseErr != nil {
 		b.logger.Error("invalid chat jid on SendError", "chat", job.ChatID, "error", parseErr)
 		return
 	}
-	b.replyText(chat, formatMediaError(err, Lang(job.Lang)))
+	b.replyText(chat, formatMediaError(err, job.Lang))
 }
 
 func (b *Bot) handleEvent(evt any) {
@@ -213,10 +200,7 @@ func (b *Bot) handleEvent(evt any) {
 
 func (b *Bot) handleMessage(msg *events.Message) {
 	// Fail-fast guards: prevent self-reply loops, group/status noise, and stale reconnect floods.
-	if msg.Info.IsFromMe {
-		return
-	}
-	if msg.Info.IsGroup || msg.Info.Chat.Server == types.BroadcastServer {
+	if msg.Info.IsFromMe || msg.Info.IsGroup || msg.Info.Chat.Server == types.BroadcastServer {
 		return
 	}
 	if time.Since(msg.Info.Timestamp) > maxMessageAge {
@@ -224,63 +208,32 @@ func (b *Bot) handleMessage(msg *events.Message) {
 		return
 	}
 
-	text := extractText(msg.Message)
-	cmd, err := ParseCommand(text, b.maxDurationSec)
+	cmd, err := ParseCommand(extractText(msg.Message), b.maxDurationSec)
 	if err != nil {
 		b.replyText(msg.Info.Chat, formatCommandError(err, cmd.Lang, b.maxDurationSec))
 		return
 	}
 
 	switch cmd.Action {
-	case ActionNone:
-		return
-	case ActionHelp:
-		b.replyText(msg.Info.Chat, formatHelpMessage(cmd.Lang, b.maxDurationSec))
-	case ActionSoundSticker:
+	case domain.ActionHelp:
+		b.replyText(msg.Info.Chat, renderMsg(msgHelp, cmd.Lang, b.maxDurationSec))
+	case domain.ActionSoundSticker:
 		b.handleSoundSticker(msg, cmd)
-	case ActionClaimToken:
+	case domain.ActionClaimToken:
 		b.handleClaimToken(msg, cmd.Token)
 	}
 }
 
-func (b *Bot) handleClaimToken(msg *events.Message, token string) {
-	if b.tokens == nil || b.queue == nil {
-		return
-	}
-	clip, ok := b.tokens.Consume(token)
-	if !ok {
-		b.replyText(msg.Info.Chat, "Código inválido ou expirado. Gere um novo código no site e envie novamente.")
-		return
-	}
-
-	job := worker.Job{
-		ChatID:     msg.Info.Chat.String(),
-		Sender:     msg.Info.Sender.User,
-		Lang:       clip.Lang,
-		VideoBytes: clip.VideoBytes,
-		Start:      clip.Start,
-		Duration:   clip.Duration,
-	}
-	if err := b.queue.Enqueue(job); err != nil {
-		b.replyText(msg.Info.Chat, formatQueueError(err, Lang(clip.Lang)))
-		return
-	}
-	b.logger.Info("web ui token claimed and enqueued", "sender", job.Sender, "token", token)
-}
-
-func (b *Bot) handleSoundSticker(msg *events.Message, cmd Command) {
+func (b *Bot) handleSoundSticker(msg *events.Message, cmd domain.Command) {
 	videoMsg := msg.Message.GetVideoMessage()
 	if videoMsg == nil {
-		b.replyText(msg.Info.Chat, formatMissingVideoMessage(cmd.Lang))
+		b.replyText(msg.Info.Chat, renderMsg(msgMissingVideo, cmd.Lang))
 		return
 	}
-
-	// Enforce size cap BEFORE downloading to avoid OOM from huge files.
 	if videoMsg.GetFileLength() > b.maxVideoBytes {
-		b.replyText(msg.Info.Chat, formatVideoTooLargeMessage(cmd.Lang, int(b.maxVideoBytes/(1024*1024))))
+		b.replyText(msg.Info.Chat, renderMsg(msgVideoTooLarge, cmd.Lang, int(b.maxVideoBytes/(1024*1024))))
 		return
 	}
-
 	if b.queue == nil {
 		b.logger.Error("worker queue is not attached")
 		return
@@ -296,15 +249,14 @@ func (b *Bot) handleSoundSticker(msg *events.Message, cmd Command) {
 		return
 	}
 
-	job := worker.Job{
+	job := domain.Job{
 		ChatID:     msg.Info.Chat.String(),
 		Sender:     msg.Info.Sender.User,
-		Lang:       string(cmd.Lang),
+		Lang:       cmd.Lang,
 		VideoBytes: videoBytes,
 		Start:      cmd.Start,
 		Duration:   cmd.Duration,
 	}
-
 	if err := b.queue.Enqueue(job); err != nil {
 		b.replyText(msg.Info.Chat, formatQueueError(err, cmd.Lang))
 		return
@@ -317,6 +269,31 @@ func (b *Bot) handleSoundSticker(msg *events.Message, cmd Command) {
 		"duration", cmd.Duration.String(),
 		"video_bytes", len(videoBytes),
 	)
+}
+
+func (b *Bot) handleClaimToken(msg *events.Message, token string) {
+	if b.tokens == nil || b.queue == nil {
+		return
+	}
+	clip, ok := b.tokens.Consume(token)
+	if !ok {
+		b.replyText(msg.Info.Chat, renderMsg(msgInvalidToken, domain.LangPT))
+		return
+	}
+
+	job := domain.Job{
+		ChatID:     msg.Info.Chat.String(),
+		Sender:     msg.Info.Sender.User,
+		Lang:       clip.Lang,
+		VideoBytes: clip.VideoBytes,
+		Start:      clip.Start,
+		Duration:   clip.Duration,
+	}
+	if err := b.queue.Enqueue(job); err != nil {
+		b.replyText(msg.Info.Chat, formatQueueError(err, clip.Lang))
+		return
+	}
+	b.logger.Info("web ui token claimed and enqueued", "sender", job.Sender, "token", token)
 }
 
 func (b *Bot) replyText(chat types.JID, text string) {
@@ -345,135 +322,4 @@ func extractText(m *waE2E.Message) string {
 		return vid.GetCaption()
 	}
 	return ""
-}
-
-func formatHelpMessage(lang Lang, maxDurationSec int) string {
-	switch lang {
-	case LangEN:
-		return fmt.Sprintf("Send a video with caption *!sound* or *!sound 0:05-0:10* (max %ds).", maxDurationSec)
-	case LangES:
-		return fmt.Sprintf("Envía un video con el texto *!sonido* o *!sonido 0:05-0:10* (máx. %ds).", maxDurationSec)
-	default:
-		return fmt.Sprintf("Envie um vídeo com a legenda *!som* ou *!som 0:05-0:10* (máx. %ds).", maxDurationSec)
-	}
-}
-
-func formatMissingVideoMessage(lang Lang) string {
-	switch lang {
-	case LangEN:
-		return "Attach a video with the caption *!sound* (or *!sound 0:05-0:10*)."
-	case LangES:
-		return "Adjunta un video con el texto *!sonido* (o *!sonido 0:05-0:10*)."
-	default:
-		return "Anexe um vídeo com a legenda *!som* (ou *!som 0:05-0:10*)."
-	}
-}
-
-func formatVideoTooLargeMessage(lang Lang, maxMB int) string {
-	switch lang {
-	case LangEN:
-		return fmt.Sprintf("Video is too large! Maximum size is %d MB.", maxMB)
-	case LangES:
-		return fmt.Sprintf("¡El video es demasiado grande! El límite máximo es de %d MB.", maxMB)
-	default:
-		return fmt.Sprintf("Vídeo muito grande! O limite máximo é de %d MB.", maxMB)
-	}
-}
-
-func formatQueueError(err error, lang Lang) string {
-	switch {
-	case errors.Is(err, worker.ErrRateLimited):
-		switch lang {
-		case LangEN:
-			return "Too many requests! Please wait a minute before trying again."
-		case LangES:
-			return "¡Demasiadas solicitudes! Espera un minuto antes de intentar de nuevo."
-		default:
-			return "Muitos pedidos seguidos! Aguarde um minuto antes de tentar novamente."
-		}
-	case errors.Is(err, worker.ErrQueueFull):
-		switch lang {
-		case LangEN:
-			return "The queue is busy right now. Try again in a few seconds!"
-		case LangES:
-			return "La cola está llena ahora. ¡Intenta de nuevo en unos segundos!"
-		default:
-			return "A fila está cheia agora. Tente novamente em alguns segundos!"
-		}
-	default:
-		return formatMediaError(err, lang)
-	}
-}
-
-func formatMediaError(err error, lang Lang) string {
-	switch {
-	case errors.Is(err, media.ErrNoAudioTrack):
-		switch lang {
-		case LangEN:
-			return "This video has no audio track to turn into a sound sticker."
-		case LangES:
-			return "Este video no tiene pista de audio para crear una figurita con sonido."
-		default:
-			return "Esse vídeo não tem áudio para virar figurinha com som."
-		}
-	case errors.Is(err, context.DeadlineExceeded):
-		switch lang {
-		case LangEN:
-			return "Processing took too long. Try a shorter video or clip range."
-		case LangES:
-			return "El procesamiento tardó demasiado. Intenta con un video o tramo más corto."
-		default:
-			return "O vídeo demorou demais para processar. Tente um trecho menor."
-		}
-	default:
-		switch lang {
-		case LangEN:
-			return "Could not process this video. Please try another clip."
-		case LangES:
-			return "No se pudo procesar este video. Intenta con otro clip."
-		default:
-			return "Não foi possível processar esse vídeo. Tente outro clipe."
-		}
-	}
-}
-
-func formatCommandError(err error, lang Lang, maxDurationSec int) string {
-	switch {
-	case errors.Is(err, ErrDurationExceeded):
-		switch lang {
-		case LangEN:
-			return fmt.Sprintf("Clip is too long! Maximum duration is %d seconds.", maxDurationSec)
-		case LangES:
-			return fmt.Sprintf("¡El tramo es demasiado largo! El límite máximo es de %d segundos.", maxDurationSec)
-		default:
-			return fmt.Sprintf("Trecho muito longo! O limite máximo é de %d segundos.", maxDurationSec)
-		}
-	case errors.Is(err, ErrInvalidRange):
-		switch lang {
-		case LangEN:
-			return "Invalid range. Use start-end format, e.g. *!sound 0:10-0:15*."
-		case LangES:
-			return "Rango inválido. Usa el formato inicio-fin, ej.: *!sonido 0:10-0:15*."
-		default:
-			return "Intervalo inválido. Use o formato início-fim, ex.: *!som 0:10-0:15*."
-		}
-	case errors.Is(err, ErrInvalidTimestamp):
-		switch lang {
-		case LangEN:
-			return "Invalid timestamp. Use seconds or mm:ss, e.g. *!sound 0:42* or *!sound 0:42-0:47*."
-		case LangES:
-			return "Tiempo inválido. Usa segundos o mm:ss, ej.: *!sonido 0:42* o *!sonido 0:42-0:47*."
-		default:
-			return "Tempo inválido. Use segundos ou mm:ss, ex.: *!som 0:42* ou *!som 0:42-0:47*."
-		}
-	default:
-		switch lang {
-		case LangEN:
-			return "Invalid command. Send *!help* for examples."
-		case LangES:
-			return "Comando inválido. Envía *!ayuda* para ver ejemplos."
-		default:
-			return "Comando inválido. Envie *!ajuda* para ver exemplos."
-		}
-	}
 }
