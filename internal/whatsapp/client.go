@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/media"
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/worker"
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
@@ -24,16 +26,23 @@ const (
 	maxMessageAge = 5 * time.Minute
 )
 
-// Bot wraps a whatsmeow client and its SQLite session container.
+// JobEnqueuer is a minimal interface decoupling WhatsApp ingestion from the concrete worker pool.
+type JobEnqueuer interface {
+	Enqueue(job worker.Job) error
+}
+
+// Bot wraps a whatsmeow client, its SQLite session container, and the bounded media queue.
 type Bot struct {
 	client         *whatsmeow.Client
 	container      *sqlstore.Container
 	logger         *slog.Logger
 	maxDurationSec int
+	maxVideoBytes  uint64
+	queue          JobEnqueuer
 }
 
 // NewBot opens the pure-Go SQLite session store (with WAL + busy_timeout) and prepares the WhatsApp client.
-func NewBot(ctx context.Context, dbPath string, maxDurationSec int, logger *slog.Logger) (*Bot, error) {
+func NewBot(ctx context.Context, dbPath string, maxVideoMB, maxDurationSec int, logger *slog.Logger) (*Bot, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, fmt.Errorf("create session db dir: %w", err)
 	}
@@ -61,10 +70,16 @@ func NewBot(ctx context.Context, dbPath string, maxDurationSec int, logger *slog
 		container:      container,
 		logger:         logger,
 		maxDurationSec: maxDurationSec,
+		maxVideoBytes:  uint64(maxVideoMB) * 1024 * 1024,
 	}
 
 	client.AddEventHandler(bot.handleEvent)
 	return bot, nil
+}
+
+// SetQueue attaches the worker pool used to process incoming media jobs asynchronously.
+func (b *Bot) SetQueue(q JobEnqueuer) {
+	b.queue = q
 }
 
 // Connect authenticates via terminal QR code on first run, or reconnects using the stored session.
@@ -106,6 +121,58 @@ func (b *Bot) Close() error {
 	return nil
 }
 
+// SendResult uploads and delivers the converted sticker back to the requester.
+// Phase 3 will upgrade this method to embed res.Opus via the native Protobuf 134->1->26->26 sound envelope.
+func (b *Bot) SendResult(ctx context.Context, job worker.Job, res media.Result) error {
+	chat, err := types.ParseJID(job.ChatID)
+	if err != nil {
+		return fmt.Errorf("parse chat jid %q: %w", job.ChatID, err)
+	}
+
+	uploadCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	uploaded, err := b.client.Upload(uploadCtx, res.WebP, whatsmeow.MediaImage)
+	if err != nil {
+		return fmt.Errorf("upload webp sticker: %w", err)
+	}
+
+	stickerMsg := &waE2E.StickerMessage{
+		URL:           proto.String(uploaded.URL),
+		DirectPath:    proto.String(uploaded.DirectPath),
+		MediaKey:      uploaded.MediaKey,
+		FileEncSHA256: uploaded.FileEncSHA256,
+		FileSHA256:    uploaded.FileSHA256,
+		FileLength:    proto.Uint64(uploaded.FileLength),
+		Mimetype:      proto.String("image/webp"),
+		Width:         proto.Uint32(512),
+		Height:        proto.Uint32(512),
+		IsAnimated:    proto.Bool(true),
+	}
+
+	if _, err := b.client.SendMessage(uploadCtx, chat, &waE2E.Message{StickerMessage: stickerMsg}); err != nil {
+		return fmt.Errorf("send sticker message: %w", err)
+	}
+
+	b.logger.Info("sticker delivered",
+		"sender", job.Sender,
+		"webp_bytes", len(res.WebP),
+		"opus_bytes", len(res.Opus),
+		"duration_sec", res.DurationSec,
+	)
+	return nil
+}
+
+// SendError translates internal conversion errors into user-friendly localized replies.
+func (b *Bot) SendError(ctx context.Context, job worker.Job, err error) {
+	chat, parseErr := types.ParseJID(job.ChatID)
+	if parseErr != nil {
+		b.logger.Error("invalid chat jid on SendError", "chat", job.ChatID, "error", parseErr)
+		return
+	}
+	b.replyText(chat, formatMediaError(err, Lang(job.Lang)))
+}
+
 func (b *Bot) handleEvent(evt any) {
 	msg, ok := evt.(*events.Message)
 	if !ok {
@@ -140,17 +207,59 @@ func (b *Bot) handleMessage(msg *events.Message) {
 	case ActionHelp:
 		b.replyText(msg.Info.Chat, formatHelpMessage(cmd.Lang, b.maxDurationSec))
 	case ActionSoundSticker:
-		b.logger.Info("sound sticker command received",
-			"sender", msg.Info.Sender.User,
-			"lang", cmd.Lang,
-			"start", cmd.Start.String(),
-			"duration", cmd.Duration.String(),
-			"has_video", msg.Message.GetVideoMessage() != nil,
-			"has_url", cmd.URL != "",
-		)
-		// Phase 2 will enqueue this into the bounded ffmpeg worker pool.
-		b.replyText(msg.Info.Chat, formatAckMessage(cmd.Lang, cmd.Start, cmd.Duration))
+		b.handleSoundSticker(msg, cmd)
 	}
+}
+
+func (b *Bot) handleSoundSticker(msg *events.Message, cmd Command) {
+	videoMsg := msg.Message.GetVideoMessage()
+	if videoMsg == nil {
+		b.replyText(msg.Info.Chat, formatMissingVideoMessage(cmd.Lang))
+		return
+	}
+
+	// Enforce size cap BEFORE downloading to avoid OOM from huge files.
+	if videoMsg.GetFileLength() > b.maxVideoBytes {
+		b.replyText(msg.Info.Chat, formatVideoTooLargeMessage(cmd.Lang, int(b.maxVideoBytes/(1024*1024))))
+		return
+	}
+
+	if b.queue == nil {
+		b.logger.Error("worker queue is not attached")
+		return
+	}
+
+	dlCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	videoBytes, err := b.client.Download(dlCtx, videoMsg)
+	if err != nil {
+		b.logger.Error("failed to download whatsapp video", "sender", msg.Info.Sender.User, "error", err)
+		b.replyText(msg.Info.Chat, formatMediaError(err, cmd.Lang))
+		return
+	}
+
+	job := worker.Job{
+		ChatID:     msg.Info.Chat.String(),
+		Sender:     msg.Info.Sender.User,
+		Lang:       string(cmd.Lang),
+		VideoBytes: videoBytes,
+		Start:      cmd.Start,
+		Duration:   cmd.Duration,
+	}
+
+	if err := b.queue.Enqueue(job); err != nil {
+		b.replyText(msg.Info.Chat, formatQueueError(err, cmd.Lang))
+		return
+	}
+
+	b.logger.Info("sound sticker job enqueued",
+		"sender", job.Sender,
+		"lang", cmd.Lang,
+		"start", cmd.Start.String(),
+		"duration", cmd.Duration.String(),
+		"video_bytes", len(videoBytes),
+	)
 }
 
 func (b *Bot) replyText(chat types.JID, text string) {
@@ -184,22 +293,90 @@ func extractText(m *waE2E.Message) string {
 func formatHelpMessage(lang Lang, maxDurationSec int) string {
 	switch lang {
 	case LangEN:
-		return fmt.Sprintf("Send a video with caption *!sound* or *!sound 0:05-0:10* (max %ds).\nWith a link: *!sound 0:42-0:47 https://...*", maxDurationSec)
+		return fmt.Sprintf("Send a video with caption *!sound* or *!sound 0:05-0:10* (max %ds).", maxDurationSec)
 	case LangES:
-		return fmt.Sprintf("Envía un video con el texto *!sonido* o *!sonido 0:05-0:10* (máx. %ds).\nCon enlace: *!sonido 0:42-0:47 https://...*", maxDurationSec)
+		return fmt.Sprintf("Envía un video con el texto *!sonido* o *!sonido 0:05-0:10* (máx. %ds).", maxDurationSec)
 	default:
-		return fmt.Sprintf("Envie um vídeo com a legenda *!som* ou *!som 0:05-0:10* (máx. %ds).\nExemplo com link: *!som 0:42-0:47 https://...*", maxDurationSec)
+		return fmt.Sprintf("Envie um vídeo com a legenda *!som* ou *!som 0:05-0:10* (máx. %ds).", maxDurationSec)
 	}
 }
 
-func formatAckMessage(lang Lang, start, dur time.Duration) string {
+func formatMissingVideoMessage(lang Lang) string {
 	switch lang {
 	case LangEN:
-		return fmt.Sprintf("Request received (%s, duration %s). Media pipeline arrives in Phase 2!", start, dur)
+		return "Attach a video with the caption *!sound* (or *!sound 0:05-0:10*)."
 	case LangES:
-		return fmt.Sprintf("Solicitud recibida (%s, duración %s). ¡El pipeline de medios llega en la Fase 2!", start, dur)
+		return "Adjunta un video con el texto *!sonido* (o *!sonido 0:05-0:10*)."
 	default:
-		return fmt.Sprintf("Pedido recebido (%s, duração %s). O pipeline de mídia entra na Fase 2!", start, dur)
+		return "Anexe um vídeo com a legenda *!som* (ou *!som 0:05-0:10*)."
+	}
+}
+
+func formatVideoTooLargeMessage(lang Lang, maxMB int) string {
+	switch lang {
+	case LangEN:
+		return fmt.Sprintf("Video is too large! Maximum size is %d MB.", maxMB)
+	case LangES:
+		return fmt.Sprintf("¡El video es demasiado grande! El límite máximo es de %d MB.", maxMB)
+	default:
+		return fmt.Sprintf("Vídeo muito grande! O limite máximo é de %d MB.", maxMB)
+	}
+}
+
+func formatQueueError(err error, lang Lang) string {
+	switch {
+	case errors.Is(err, worker.ErrRateLimited):
+		switch lang {
+		case LangEN:
+			return "Too many requests! Please wait a minute before trying again."
+		case LangES:
+			return "¡Demasiadas solicitudes! Espera un minuto antes de intentar de nuevo."
+		default:
+			return "Muitos pedidos seguidos! Aguarde um minuto antes de tentar novamente."
+		}
+	case errors.Is(err, worker.ErrQueueFull):
+		switch lang {
+		case LangEN:
+			return "The queue is busy right now. Try again in a few seconds!"
+		case LangES:
+			return "La cola está llena ahora. ¡Intenta de nuevo en unos segundos!"
+		default:
+			return "A fila está cheia agora. Tente novamente em alguns segundos!"
+		}
+	default:
+		return formatMediaError(err, lang)
+	}
+}
+
+func formatMediaError(err error, lang Lang) string {
+	switch {
+	case errors.Is(err, media.ErrNoAudioTrack):
+		switch lang {
+		case LangEN:
+			return "This video has no audio track to turn into a sound sticker."
+		case LangES:
+			return "Este video no tiene pista de audio para crear una figurita con sonido."
+		default:
+			return "Esse vídeo não tem áudio para virar figurinha com som."
+		}
+	case errors.Is(err, context.DeadlineExceeded):
+		switch lang {
+		case LangEN:
+			return "Processing took too long. Try a shorter video or clip range."
+		case LangES:
+			return "El procesamiento tardó demasiado. Intenta con un video o tramo más corto."
+		default:
+			return "O vídeo demorou demais para processar. Tente um trecho menor."
+		}
+	default:
+		switch lang {
+		case LangEN:
+			return "Could not process this video. Please try another clip."
+		case LangES:
+			return "No se pudo procesar este video. Intenta con otro clip."
+		default:
+			return "Não foi possível processar esse vídeo. Tente outro clipe."
+		}
 	}
 }
 
