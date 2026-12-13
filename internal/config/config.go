@@ -1,13 +1,14 @@
 package config
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
 
 const (
@@ -21,11 +22,9 @@ const (
 )
 
 var (
-	// ErrInvalidConfig is wrapped when an environment variable fails parsing or bounds validation.
-	ErrInvalidConfig = errors.New("invalid configuration")
-
-	// ErrMissingDependency is wrapped when a required external binary is not found in PATH.
-	ErrMissingDependency = errors.New("missing runtime dependency")
+	// Re-exported aliases keep callers and tests concise while sharing canonical domain errors.
+	ErrInvalidConfig     = domain.ErrInvalidConfig
+	ErrMissingDependency = domain.ErrMissingDependency
 )
 
 // Config holds runtime limits, paths, web server settings, and logging settings loaded from env vars.
