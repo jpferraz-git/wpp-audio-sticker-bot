@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/media"
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
 
 type fakeProcessor struct {
@@ -19,19 +19,19 @@ type fakeProcessor struct {
 	calls atomic.Int32
 }
 
-func (f *fakeProcessor) Convert(ctx context.Context, input []byte, start, dur time.Duration) (media.Result, error) {
+func (f *fakeProcessor) Convert(ctx context.Context, input []byte, start, dur time.Duration) (domain.MediaResult, error) {
 	f.calls.Add(1)
 	if f.block != nil {
 		select {
 		case <-f.block:
 		case <-ctx.Done():
-			return media.Result{}, ctx.Err()
+			return domain.MediaResult{}, ctx.Err()
 		}
 	}
 	if f.err != nil {
-		return media.Result{}, f.err
+		return domain.MediaResult{}, f.err
 	}
-	return media.Result{WebP: []byte("RIFFxxxxWEBP"), Opus: []byte("OggS"), DurationSec: 2}, nil
+	return domain.MediaResult{WebP: []byte("RIFFxxxxWEBP"), Opus: []byte("OggS"), DurationSec: 2}, nil
 }
 
 type fakeDelivery struct {
@@ -39,12 +39,12 @@ type fakeDelivery struct {
 	errs    atomic.Int32
 }
 
-func (d *fakeDelivery) SendResult(ctx context.Context, job Job, res media.Result) error {
+func (d *fakeDelivery) SendResult(ctx context.Context, job domain.Job, res domain.MediaResult) error {
 	d.results.Add(1)
 	return nil
 }
 
-func (d *fakeDelivery) SendError(ctx context.Context, job Job, err error) {
+func (d *fakeDelivery) SendError(ctx context.Context, job domain.Job, err error) {
 	d.errs.Add(1)
 }
 
@@ -66,7 +66,6 @@ func TestRateLimiterWindowWithFakeClock(t *testing.T) {
 		t.Fatal("independent sender userB should not be affected by userA")
 	}
 
-	// Advance fake clock past the 1-minute window without using time.Sleep.
 	now = now.Add(61 * time.Second)
 	if !limiter.Allow("userA") {
 		t.Fatal("userA should be allowed again after sliding window expires")
@@ -78,16 +77,14 @@ func TestPoolBackpressureQueueFull(t *testing.T) {
 	proc := &fakeProcessor{block: blocker}
 	deliv := &fakeDelivery{}
 
-	// 1 worker + buffer of 1 => 1 active + 1 queued = 2 accepted, 3rd must return ErrQueueFull.
 	pool := NewPool(1, 1, 100, proc, deliv, discardLogger())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Do not start workers yet so the buffer fills deterministically.
-	if err := pool.Enqueue(Job{Sender: "u1"}); err != nil {
+	if err := pool.Enqueue(domain.Job{Sender: "u1"}); err != nil {
 		t.Fatalf("first enqueue failed: %v", err)
 	}
-	if err := pool.Enqueue(Job{Sender: "u2"}); !errors.Is(err, ErrQueueFull) {
+	if err := pool.Enqueue(domain.Job{Sender: "u2"}); !errors.Is(err, domain.ErrQueueFull) {
 		t.Fatalf("second enqueue err = %v, want ErrQueueFull", err)
 	}
 
@@ -112,7 +109,7 @@ func TestPoolConcurrentEnqueueRaceSafety(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			_ = pool.Enqueue(Job{
+			_ = pool.Enqueue(domain.Job{
 				Sender:     "sender-concurrent",
 				VideoBytes: []byte("fake"),
 				Duration:   2 * time.Second,
@@ -122,23 +119,22 @@ func TestPoolConcurrentEnqueueRaceSafety(t *testing.T) {
 	wg.Wait()
 	pool.Shutdown()
 
-	// Rate limit is 10/min for the same sender => at most 10 jobs must execute.
 	if got := deliv.results.Load(); got != 10 {
 		t.Fatalf("processed jobs = %d, want exactly 10 (rate limit)", got)
 	}
-	if err := pool.Enqueue(Job{Sender: "late"}); !errors.Is(err, ErrPoolClosed) {
+	if err := pool.Enqueue(domain.Job{Sender: "late"}); !errors.Is(err, domain.ErrPoolClosed) {
 		t.Fatalf("enqueue after Shutdown err = %v, want ErrPoolClosed", err)
 	}
 }
 
 func TestPoolRoutesConversionErrorsToDelivery(t *testing.T) {
-	proc := &fakeProcessor{err: media.ErrNoAudioTrack}
+	proc := &fakeProcessor{err: domain.ErrNoAudioTrack}
 	deliv := &fakeDelivery{}
 
 	pool := NewPool(2, 4, 10, proc, deliv, discardLogger())
 	pool.Start(context.Background())
 
-	if err := pool.Enqueue(Job{Sender: "u1"}); err != nil {
+	if err := pool.Enqueue(domain.Job{Sender: "u1"}); err != nil {
 		t.Fatalf("enqueue failed: %v", err)
 	}
 	pool.Shutdown()
