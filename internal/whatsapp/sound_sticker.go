@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"golang.org/x/crypto/hkdf"
@@ -20,9 +21,6 @@ const (
 	sidecarMACLen    = 10
 	waAudioKeyInfo   = "WhatsApp Audio Keys"
 )
-
-// ErrEncHashMismatch indicates the locally re-encrypted audio does not match WhatsApp's uploaded FileEncSHA256.
-var ErrEncHashMismatch = errors.New("encrypted audio hash mismatch")
 
 // BuildSoundStickerMessage constructs WhatsApp's native sound-sticker Protobuf envelope:
 // Message.AudioStickerMessage (field 134) -> FutureProofMessage -> StickerMessage (field 26) -> AudioMessage (field 26).
@@ -106,7 +104,7 @@ func ComputeStreamingSidecar(plaintext, mediaKey, expectedEncSHA256 []byte) ([]b
 	encHash.Write(encrypted)
 	encHash.Write(fullMAC)
 	if len(expectedEncSHA256) > 0 && !hmac.Equal(encHash.Sum(nil), expectedEncSHA256) {
-		return nil, ErrEncHashMismatch
+		return nil, domain.ErrEncHashMismatch
 	}
 
 	var sidecar []byte
