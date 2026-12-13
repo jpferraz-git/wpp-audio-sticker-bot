@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
 
 //go:embed static/index.html
@@ -104,18 +106,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	// Cap total request body BEFORE reading to protect server RAM against oversized uploads.
-	const multipartOverhead = 1 << 20 // 1 MiB for form fields/headers
+	const multipartOverhead = 1 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, s.maxVideoBytes+multipartOverhead)
 
 	if err := r.ParseMultipartForm(4 << 20); err != nil {
+		status := http.StatusBadRequest
+		msg := "invalid multipart upload"
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
-				"error": fmt.Sprintf("video exceeds max limit of %d MB", s.maxVideoBytes/(1024*1024)),
-			})
-			return
+			status = http.StatusRequestEntityTooLarge
+			msg = fmt.Sprintf("video exceeds max limit of %d MB", s.maxVideoBytes/(1024*1024))
 		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid multipart upload"})
+		writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 	defer func() {
@@ -124,77 +126,83 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	startSec, err := strconv.ParseFloat(strings.TrimSpace(r.FormValue("start_sec")), 64)
-	if err != nil || startSec < 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid start_sec"})
-		return
-	}
-	endSec, err := strconv.ParseFloat(strings.TrimSpace(r.FormValue("end_sec")), 64)
-	if err != nil || endSec <= startSec {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "end_sec must be greater than start_sec"})
-		return
-	}
-	durSec := endSec - startSec
-	if durSec > float64(s.maxDurationSec) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": fmt.Sprintf("clip duration exceeds maximum of %d seconds", s.maxDurationSec),
-		})
-		return
-	}
-
-	file, _, err := r.FormFile("video")
+	start, dur, err := parseTimeWindow(r, s.maxDurationSec)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing video file field"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	defer file.Close()
 
-	videoBytes, err := io.ReadAll(io.LimitReader(file, s.maxVideoBytes+1))
+	videoBytes, status, err := readUploadedVideo(r, s.maxVideoBytes)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to read uploaded video"})
-		return
-	}
-	if int64(len(videoBytes)) > s.maxVideoBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
-			"error": fmt.Sprintf("video exceeds max limit of %d MB", s.maxVideoBytes/(1024*1024)),
-		})
-		return
-	}
-	if len(videoBytes) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "uploaded video is empty"})
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 
-	lang := strings.ToLower(strings.TrimSpace(r.FormValue("lang")))
-	if lang != "pt" && lang != "en" && lang != "es" {
-		lang = "pt"
-	}
-
-	code, err := s.store.Create(PendingClip{
+	code, err := s.store.Create(domain.PendingClip{
 		VideoBytes: videoBytes,
-		Start:      time.Duration(startSec * float64(time.Second)),
-		Duration:   time.Duration(durSec * float64(time.Second)),
-		Lang:       lang,
+		Start:      start,
+		Duration:   dur,
+		Lang:       domain.NormalizeLang(strings.ToLower(strings.TrimSpace(r.FormValue("lang")))),
 	})
 	if err != nil {
-		if errors.Is(err, ErrStoreFull) {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "server busy, try again shortly"})
-			return
+		status := http.StatusInternalServerError
+		msg := "could not create claim code"
+		if errors.Is(err, domain.ErrStoreFull) {
+			status = http.StatusServiceUnavailable
+			msg = "server busy, try again shortly"
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create claim code"})
+		writeJSON(w, status, map[string]string{"error": msg})
 		return
-	}
-
-	waURL := ""
-	if s.botPhone != "" {
-		waURL = fmt.Sprintf("https://wa.me/%s?text=%s", url.PathEscape(s.botPhone), url.QueryEscape(code))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"code":           code,
-		"wa_url":         waURL,
+		"wa_url":         buildWhatsAppClaimURL(s.botPhone, code),
 		"expires_in_sec": int(s.store.ttl.Seconds()),
 	})
+}
+
+func parseTimeWindow(r *http.Request, maxDurationSec int) (time.Duration, time.Duration, error) {
+	startSec, err := strconv.ParseFloat(strings.TrimSpace(r.FormValue("start_sec")), 64)
+	if err != nil || startSec < 0 {
+		return 0, 0, errors.New("invalid start_sec")
+	}
+	endSec, err := strconv.ParseFloat(strings.TrimSpace(r.FormValue("end_sec")), 64)
+	if err != nil || endSec <= startSec {
+		return 0, 0, errors.New("end_sec must be greater than start_sec")
+	}
+	durSec := endSec - startSec
+	if durSec > float64(maxDurationSec) {
+		return 0, 0, fmt.Errorf("clip duration exceeds maximum of %d seconds", maxDurationSec)
+	}
+	return time.Duration(startSec * float64(time.Second)), time.Duration(durSec * float64(time.Second)), nil
+}
+
+func readUploadedVideo(r *http.Request, maxVideoBytes int64) ([]byte, int, error) {
+	file, _, err := r.FormFile("video")
+	if err != nil {
+		return nil, http.StatusBadRequest, errors.New("missing video file field")
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxVideoBytes+1))
+	if err != nil {
+		return nil, http.StatusInternalServerError, errors.New("failed to read uploaded video")
+	}
+	if int64(len(data)) > maxVideoBytes {
+		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("video exceeds max limit of %d MB", maxVideoBytes/(1024*1024))
+	}
+	if len(data) == 0 {
+		return nil, http.StatusBadRequest, errors.New("uploaded video is empty")
+	}
+	return data, http.StatusOK, nil
+}
+
+func buildWhatsAppClaimURL(botPhone, code string) string {
+	if botPhone == "" {
+		return ""
+	}
+	return fmt.Sprintf("https://wa.me/%s?text=%s", url.PathEscape(botPhone), url.QueryEscape(code))
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
