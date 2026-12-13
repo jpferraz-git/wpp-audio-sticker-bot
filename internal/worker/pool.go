@@ -2,52 +2,19 @@ package worker
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"sync"
 	"time"
 
-	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/media"
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
-
-var (
-	// ErrRateLimited is returned when a sender exceeds their per-minute quota.
-	ErrRateLimited = errors.New("sender rate limit exceeded")
-
-	// ErrQueueFull is returned immediately via select/default when the job buffer is saturated.
-	ErrQueueFull = errors.New("worker queue is full")
-
-	// ErrPoolClosed is returned when trying to enqueue after Shutdown has started.
-	ErrPoolClosed = errors.New("worker pool is closed")
-)
-
-// MediaProcessor is a small consumer-side interface so Pool can be unit-tested without ffmpeg.
-type MediaProcessor interface {
-	Convert(ctx context.Context, input []byte, start, dur time.Duration) (media.Result, error)
-}
-
-// Delivery decouples worker execution from the WhatsApp transport layer.
-type Delivery interface {
-	SendResult(ctx context.Context, job Job, res media.Result) error
-	SendError(ctx context.Context, job Job, err error)
-}
-
-// Job represents a single media conversion request queued for a worker goroutine.
-type Job struct {
-	ChatID     string
-	Sender     string
-	Lang       string
-	VideoBytes []byte
-	Start      time.Duration
-	Duration   time.Duration
-}
 
 // Pool coordinates a fixed number of worker goroutines pulling jobs from a bounded channel.
 type Pool struct {
 	workers   int
-	jobs      chan Job
-	processor MediaProcessor
-	delivery  Delivery
+	jobs      chan domain.Job
+	processor domain.MediaProcessor
+	delivery  domain.Delivery
 	limiter   *RateLimiter
 	logger    *slog.Logger
 
@@ -61,8 +28,8 @@ func NewPool(
 	workers int,
 	queueSize int,
 	rateLimitPerMin int,
-	processor MediaProcessor,
-	delivery Delivery,
+	processor domain.MediaProcessor,
+	delivery domain.Delivery,
 	logger *slog.Logger,
 ) *Pool {
 	if workers < 1 {
@@ -73,7 +40,7 @@ func NewPool(
 	}
 	return &Pool{
 		workers:   workers,
-		jobs:      make(chan Job, queueSize),
+		jobs:      make(chan domain.Job, queueSize),
 		processor: processor,
 		delivery:  delivery,
 		limiter:   NewRateLimiter(rateLimitPerMin, time.Minute),
@@ -94,23 +61,23 @@ func (p *Pool) Start(ctx context.Context) {
 }
 
 // Enqueue validates rate limits and pushes a job without blocking the WhatsApp event loop.
-func (p *Pool) Enqueue(job Job) error {
+func (p *Pool) Enqueue(job domain.Job) error {
 	// Guard closed flag so we never send on a closed channel (which panics in Go).
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.closed {
-		return ErrPoolClosed
+		return domain.ErrPoolClosed
 	}
 	if !p.limiter.Allow(job.Sender) {
-		return ErrRateLimited
+		return domain.ErrRateLimited
 	}
 
 	select {
 	case p.jobs <- job:
 		return nil
 	default:
-		return ErrQueueFull
+		return domain.ErrQueueFull
 	}
 }
 
