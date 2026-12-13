@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
@@ -85,7 +86,7 @@ func TestComputeStreamingSidecarMultiChunk(t *testing.T) {
 
 	// Invalid expectedEncSHA256 must fail with ErrEncHashMismatch.
 	wrongHash := bytes.Repeat([]byte{0xFF}, 32)
-	if _, err := ComputeStreamingSidecar(small, mediaKey, wrongHash); !errors.Is(err, ErrEncHashMismatch) {
+	if _, err := ComputeStreamingSidecar(small, mediaKey, wrongHash); !errors.Is(err, domain.ErrEncHashMismatch) {
 		t.Fatalf("expected ErrEncHashMismatch, got %v", err)
 	}
 }
