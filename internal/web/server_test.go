@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
 
 func buildUploadRequest(t *testing.T, videoPayload []byte, startSec, endSec string) *http.Request {
@@ -65,7 +67,7 @@ func TestWebUploadAndSingleUseTokenClaim(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected token %q to be consumable", resp.Code)
 	}
-	if clip.Start != 2*time.Second || clip.Duration != 5*time.Second || clip.Lang != "en" {
+	if clip.Start != 2*time.Second || clip.Duration != 5*time.Second || clip.Lang != domain.LangEN {
 		t.Fatalf("unexpected clip metadata: %+v", clip)
 	}
 	if _, ok := store.Consume(resp.Code); ok {
