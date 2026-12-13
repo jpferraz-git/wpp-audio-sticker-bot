@@ -73,15 +73,18 @@ wpp-audio-sticker-bot/
 │   └── bot/
 │       └── main.go            # Entrypoint: config wiring, OS signals, graceful shutdown
 ├── internal/                  # Compiler-enforced private packages
+│   ├── domain/                # Shared models (models.go), interfaces (contracts.go), sentinel errors (errors.go)
 │   ├── config/                # Env vars parsing, defaults, fail-fast validation
-│   ├── whatsapp/              # whatsmeow client, QR/Pairing auth, DM router, Protobuf sound envelope
+│   ├── whatsapp/              # whatsmeow client, parser, localized messages catalog, native sound envelope
 │   ├── worker/                # Fixed worker pool, backpressure, per-sender rate limiter
-│   ├── media/                 # ffmpeg runner (WebP + Ogg/Opus), streamingSidecar, temp cleanup
-│   └── web/                   # (Phase 4) Embedded Web UI + short-lived wa.me token store
-└── Dockerfile                 # (Phase 4) Multi-stage minimal image (Alpine + ffmpeg)
+│   ├── media/                 # ffmpeg runner (WebP + Ogg/Opus) and safe temp cleanup
+│   └── web/                   # Embedded Web UI (net/http + go:embed) + single-use wa.me token store
+├── Dockerfile                 # Multi-stage minimal image (Alpine + ffmpeg + non-root)
+└── .github/workflows/ci.yml   # gofmt, go vet, go test -race, linux/arm64 cross-compile
 ```
 
 ### Dependency Flow (No Circular Imports)
+- `internal/domain` has **zero external dependencies** and defines canonical models, sentinel errors, and service contracts (`MediaProcessor`, `Delivery`, `JobEnqueuer`, `TokenConsumer`).
 - `cmd/bot` wires everything together (`config`, `media`, `worker`, `whatsapp`, `web`).
-- `internal/worker` depends only on **small interfaces** (e.g., `MediaProcessor`, `StickerSender`), never on `whatsmeow` directly — making concurrency and rate-limit tests fast and deterministic with `go test -race`.
-- `internal/media` knows nothing about WhatsApp; it only converts input media + time range into `(webpBytes, opusBytes, sidecarBytes, durationSec)`.
+- `internal/worker` depends only on `internal/domain`, never on `whatsmeow` or `ffmpeg` directly — making concurrency and rate-limit tests fast and deterministic with `go test -race`.
+- `internal/media` knows nothing about WhatsApp; it only converts input media + time range into `domain.MediaResult`.
