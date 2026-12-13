@@ -1,90 +1,36 @@
 package whatsapp
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
-
-var (
-	// ErrInvalidTimestamp is wrapped when a timestamp token cannot be parsed as seconds or mm:ss / hh:mm:ss.
-	ErrInvalidTimestamp = errors.New("invalid timestamp")
-
-	// ErrInvalidRange is wrapped when end <= start or a range syntax is malformed.
-	ErrInvalidRange = errors.New("invalid time range")
-
-	// ErrDurationExceeded is wrapped when the requested clip duration exceeds the configured maximum.
-	ErrDurationExceeded = errors.New("requested duration exceeds limit")
-)
-
-// Action identifies the user intent parsed from a WhatsApp text/caption.
-type Action int
-
-const (
-	ActionNone Action = iota
-	ActionSoundSticker
-	ActionHelp
-	ActionClaimToken
-)
-
-// Lang identifies the reply language inferred from the command alias.
-type Lang string
-
-const (
-	LangPT Lang = "pt"
-	LangEN Lang = "en"
-	LangES Lang = "es"
-)
-
-// Command holds a validated user command parsed from a DM text or video caption.
-type Command struct {
-	Action   Action
-	Lang     Lang
-	Start    time.Duration
-	Duration time.Duration
-	HasRange bool
-	URL      string
-	Token    string
-}
 
 // ParseCommand parses commands in PT/EN/ES (e.g. "!som", "!sound", "!sonido", "!ajuda", "!help", "!ayuda")
 // as well as single-use Web UI claim tokens ("FIG-XXXXXX").
-func ParseCommand(raw string, maxDurationSec int) (Command, error) {
+func ParseCommand(raw string, maxDurationSec int) (domain.Command, error) {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
-		return Command{Action: ActionNone}, nil
+		return domain.Command{Action: domain.ActionNone}, nil
 	}
 
 	firstUpper := strings.ToUpper(fields[0])
 	if strings.HasPrefix(firstUpper, "FIG-") && len(firstUpper) == 10 {
-		return Command{Action: ActionClaimToken, Lang: LangPT, Token: firstUpper}, nil
+		return domain.Command{Action: domain.ActionClaimToken, Lang: domain.LangPT, Token: firstUpper}, nil
 	}
 
-	var (
-		action Action
-		lang   Lang
-	)
-
-	switch strings.ToLower(fields[0]) {
-	case "!ajuda", "!menu":
-		return Command{Action: ActionHelp, Lang: LangPT}, nil
-	case "!help":
-		return Command{Action: ActionHelp, Lang: LangEN}, nil
-	case "!ayuda":
-		return Command{Action: ActionHelp, Lang: LangES}, nil
-	case "!som", "!fs", "!audio", "!áudio":
-		action, lang = ActionSoundSticker, LangPT
-	case "!sound", "!snd":
-		action, lang = ActionSoundSticker, LangEN
-	case "!sonido", "!son":
-		action, lang = ActionSoundSticker, LangES
-	default:
-		return Command{Action: ActionNone}, nil
+	action, lang, ok := matchTrigger(strings.ToLower(fields[0]))
+	if !ok {
+		return domain.Command{Action: domain.ActionNone}, nil
+	}
+	if action == domain.ActionHelp {
+		return domain.Command{Action: domain.ActionHelp, Lang: lang}, nil
 	}
 
-	cmd := Command{
+	cmd := domain.Command{
 		Action:   action,
 		Lang:     lang,
 		Start:    0,
@@ -99,11 +45,9 @@ func ParseCommand(raw string, maxDurationSec int) (Command, error) {
 			continue
 		}
 
-		// Parse time token: either "start-end" or "start".
 		start, dur, err := parseTimeSpec(tok, maxDurationSec)
 		if err != nil {
-			// Return cmd.Lang even on error so the caller can reply in the user's language.
-			return Command{Lang: lang}, err
+			return domain.Command{Lang: lang}, err
 		}
 		cmd.Start = start
 		cmd.Duration = dur
@@ -111,6 +55,25 @@ func ParseCommand(raw string, maxDurationSec int) (Command, error) {
 	}
 
 	return cmd, nil
+}
+
+func matchTrigger(trigger string) (domain.Action, domain.Lang, bool) {
+	switch trigger {
+	case "!ajuda", "!menu":
+		return domain.ActionHelp, domain.LangPT, true
+	case "!help":
+		return domain.ActionHelp, domain.LangEN, true
+	case "!ayuda":
+		return domain.ActionHelp, domain.LangES, true
+	case "!som", "!fs", "!audio", "!áudio":
+		return domain.ActionSoundSticker, domain.LangPT, true
+	case "!sound", "!snd":
+		return domain.ActionSoundSticker, domain.LangEN, true
+	case "!sonido", "!son":
+		return domain.ActionSoundSticker, domain.LangES, true
+	default:
+		return domain.ActionNone, "", false
+	}
 }
 
 func isHTTPURL(s string) bool {
@@ -124,7 +87,7 @@ func parseTimeSpec(tok string, maxDurationSec int) (time.Duration, time.Duration
 	if strings.Contains(tok, "-") {
 		parts := strings.Split(tok, "-")
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			return 0, 0, fmt.Errorf("%w: %q (expected start-end, e.g. 0:42-0:47)", ErrInvalidRange, tok)
+			return 0, 0, fmt.Errorf("%w: %q (expected start-end, e.g. 0:42-0:47)", domain.ErrInvalidRange, tok)
 		}
 		start, err := parseTimestamp(parts[0])
 		if err != nil {
@@ -135,11 +98,11 @@ func parseTimeSpec(tok string, maxDurationSec int) (time.Duration, time.Duration
 			return 0, 0, err
 		}
 		if end <= start {
-			return 0, 0, fmt.Errorf("%w: end (%s) must be greater than start (%s)", ErrInvalidRange, parts[1], parts[0])
+			return 0, 0, fmt.Errorf("%w: end (%s) must be greater than start (%s)", domain.ErrInvalidRange, parts[1], parts[0])
 		}
 		dur := end - start
 		if dur > maxDur {
-			return 0, 0, fmt.Errorf("%w: %ds > max %ds", ErrDurationExceeded, int(dur.Seconds()), maxDurationSec)
+			return 0, 0, fmt.Errorf("%w: %ds > max %ds", domain.ErrDurationExceeded, int(dur.Seconds()), maxDurationSec)
 		}
 		return start, dur, nil
 	}
@@ -155,7 +118,7 @@ func parseTimeSpec(tok string, maxDurationSec int) (time.Duration, time.Duration
 func parseTimestamp(s string) (time.Duration, error) {
 	trimmed := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), "s")
 	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
-		return 0, fmt.Errorf("%w: %q", ErrInvalidTimestamp, s)
+		return 0, fmt.Errorf("%w: %q", domain.ErrInvalidTimestamp, s)
 	}
 
 	parts := strings.Split(trimmed, ":")
@@ -163,14 +126,14 @@ func parseTimestamp(s string) (time.Duration, error) {
 	case 1:
 		sec, err := strconv.Atoi(parts[0])
 		if err != nil || sec < 0 {
-			return 0, fmt.Errorf("%w: %q", ErrInvalidTimestamp, s)
+			return 0, fmt.Errorf("%w: %q", domain.ErrInvalidTimestamp, s)
 		}
 		return time.Duration(sec) * time.Second, nil
 	case 2:
 		min, err1 := strconv.Atoi(parts[0])
 		sec, err2 := strconv.Atoi(parts[1])
 		if err1 != nil || err2 != nil || min < 0 || sec < 0 || sec >= 60 {
-			return 0, fmt.Errorf("%w: %q", ErrInvalidTimestamp, s)
+			return 0, fmt.Errorf("%w: %q", domain.ErrInvalidTimestamp, s)
 		}
 		return time.Duration(min*60+sec) * time.Second, nil
 	case 3:
@@ -178,10 +141,10 @@ func parseTimestamp(s string) (time.Duration, error) {
 		min, err2 := strconv.Atoi(parts[1])
 		sec, err3 := strconv.Atoi(parts[2])
 		if err1 != nil || err2 != nil || err3 != nil || hr < 0 || min < 0 || min >= 60 || sec < 0 || sec >= 60 {
-			return 0, fmt.Errorf("%w: %q", ErrInvalidTimestamp, s)
+			return 0, fmt.Errorf("%w: %q", domain.ErrInvalidTimestamp, s)
 		}
 		return time.Duration(hr*3600+min*60+sec) * time.Second, nil
 	default:
-		return 0, fmt.Errorf("%w: %q", ErrInvalidTimestamp, s)
+		return 0, fmt.Errorf("%w: %q", domain.ErrInvalidTimestamp, s)
 	}
 }
