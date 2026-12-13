@@ -3,7 +3,6 @@ package media
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -22,21 +22,6 @@ const (
 	// defaultJobTimeout caps a single ffmpeg conversion so corrupted clips never hang a worker.
 	defaultJobTimeout = 25 * time.Second
 )
-
-var (
-	// ErrNoAudioTrack is returned when the input video has no audio stream to extract.
-	ErrNoAudioTrack = errors.New("video has no audio track")
-
-	// ErrConversionFailed wraps unexpected ffmpeg execution failures.
-	ErrConversionFailed = errors.New("media conversion failed")
-)
-
-// Result holds the encoded sticker animation and Opus audio ready for WhatsApp delivery.
-type Result struct {
-	WebP        []byte
-	Opus        []byte
-	DurationSec uint32
-}
 
 // FFmpegProcessor converts raw video clips into 512x512 animated WebP + 48kHz mono Ogg/Opus.
 type FFmpegProcessor struct {
@@ -50,12 +35,12 @@ func NewFFmpegProcessor() *FFmpegProcessor {
 
 // Convert trims the input video and encodes WebP and Ogg/Opus in parallel using errgroup.
 // If either ffmpeg invocation fails, errgroup cancels the shared context to kill the sibling process immediately.
-func (p *FFmpegProcessor) Convert(ctx context.Context, input []byte, start, dur time.Duration) (Result, error) {
+func (p *FFmpegProcessor) Convert(ctx context.Context, input []byte, start, dur time.Duration) (domain.MediaResult, error) {
 	if len(input) == 0 {
-		return Result{}, fmt.Errorf("%w: empty video payload", ErrConversionFailed)
+		return domain.MediaResult{}, fmt.Errorf("%w: empty video payload", domain.ErrConversionFailed)
 	}
 	if dur <= 0 {
-		return Result{}, fmt.Errorf("%w: duration must be positive", ErrConversionFailed)
+		return domain.MediaResult{}, fmt.Errorf("%w: duration must be positive", domain.ErrConversionFailed)
 	}
 
 	timeout := p.Timeout
@@ -68,38 +53,33 @@ func (p *FFmpegProcessor) Convert(ctx context.Context, input []byte, start, dur 
 	// Isolated temp dir guarantees zero permanent media storage and safe cleanup even on panic/error.
 	tmpDir, err := os.MkdirTemp("", "wpp-sticker-*")
 	if err != nil {
-		return Result{}, fmt.Errorf("create temp workdir: %w", err)
+		return domain.MediaResult{}, fmt.Errorf("create temp workdir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
 	inPath := filepath.Join(tmpDir, "input.mp4")
 	if err := os.WriteFile(inPath, input, 0o600); err != nil {
-		return Result{}, fmt.Errorf("write temp input: %w", err)
+		return domain.MediaResult{}, fmt.Errorf("write temp input: %w", err)
 	}
 
 	webpPath := filepath.Join(tmpDir, "sticker.webp")
 	opusPath := filepath.Join(tmpDir, "audio.ogg")
 
 	g, gctx := errgroup.WithContext(jobCtx)
-
-	g.Go(func() error {
-		return encodeAnimatedWebP(gctx, inPath, webpPath, start, dur)
-	})
-	g.Go(func() error {
-		return encodeOpusAudio(gctx, inPath, opusPath, start, dur)
-	})
+	g.Go(func() error { return encodeAnimatedWebP(gctx, inPath, webpPath, start, dur) })
+	g.Go(func() error { return encodeOpusAudio(gctx, inPath, opusPath, start, dur) })
 
 	if err := g.Wait(); err != nil {
-		return Result{}, err
+		return domain.MediaResult{}, err
 	}
 
 	webpBytes, err := os.ReadFile(webpPath)
 	if err != nil {
-		return Result{}, fmt.Errorf("read generated webp: %w", err)
+		return domain.MediaResult{}, fmt.Errorf("read generated webp: %w", err)
 	}
 	opusBytes, err := os.ReadFile(opusPath)
 	if err != nil {
-		return Result{}, fmt.Errorf("read generated opus: %w", err)
+		return domain.MediaResult{}, fmt.Errorf("read generated opus: %w", err)
 	}
 
 	secs := uint32(dur.Seconds())
@@ -107,7 +87,7 @@ func (p *FFmpegProcessor) Convert(ctx context.Context, input []byte, start, dur 
 		secs = 1
 	}
 
-	return Result{
+	return domain.MediaResult{
 		WebP:        webpBytes,
 		Opus:        opusBytes,
 		DurationSec: secs,
@@ -179,9 +159,9 @@ func encodeOpusAudio(ctx context.Context, inPath, outPath string, start, dur tim
 		}
 		msg := stderr.String()
 		if strings.Contains(msg, "matches no streams") || strings.Contains(msg, "does not contain any stream") {
-			return fmt.Errorf("%w: %s", ErrNoAudioTrack, strings.TrimSpace(lastLine(msg)))
+			return fmt.Errorf("%w: %s", domain.ErrNoAudioTrack, strings.TrimSpace(lastLine(msg)))
 		}
-		return fmt.Errorf("%w (opus): %v: %s", ErrConversionFailed, err, strings.TrimSpace(lastLine(msg)))
+		return fmt.Errorf("%w (opus): %v: %s", domain.ErrConversionFailed, err, strings.TrimSpace(lastLine(msg)))
 	}
 	return nil
 }
@@ -194,7 +174,7 @@ func runFFmpeg(ctx context.Context, args []string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("%w: %v: %s", ErrConversionFailed, err, strings.TrimSpace(lastLine(stderr.String())))
+		return fmt.Errorf("%w: %v: %s", domain.ErrConversionFailed, err, strings.TrimSpace(lastLine(stderr.String())))
 	}
 	return nil
 }
