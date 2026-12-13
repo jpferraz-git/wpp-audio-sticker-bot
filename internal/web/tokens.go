@@ -3,12 +3,13 @@ package web
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
 
 const (
@@ -17,18 +18,6 @@ const (
 	tokenPrefix   = "FIG-"
 )
 
-// ErrStoreFull is returned when too many unclaimed clips are held in memory.
-var ErrStoreFull = errors.New("pending token store is full")
-
-// PendingClip holds a trimmed video request waiting to be claimed via WhatsApp DM.
-type PendingClip struct {
-	VideoBytes []byte
-	Start      time.Duration
-	Duration   time.Duration
-	Lang       string
-	ExpiresAt  time.Time
-}
-
 // TokenStore stores short-lived, single-use claim codes in memory so web users prove
 // WhatsApp ownership by sending the code themselves (preventing third-party spam).
 type TokenStore struct {
@@ -36,7 +25,7 @@ type TokenStore struct {
 	ttl      time.Duration
 	maxItems int
 	now      func() time.Time
-	items    map[string]PendingClip
+	items    map[string]domain.PendingClip
 }
 
 // NewTokenStore creates a bounded in-memory token store with automatic TTL expiration.
@@ -51,18 +40,18 @@ func NewTokenStore(ttl time.Duration, maxItems int) *TokenStore {
 		ttl:      ttl,
 		maxItems: maxItems,
 		now:      time.Now,
-		items:    make(map[string]PendingClip),
+		items:    make(map[string]domain.PendingClip),
 	}
 }
 
 // Create stores clip under a random FIG-XXXXXX token and returns the code.
-func (s *TokenStore) Create(clip PendingClip) (string, error) {
+func (s *TokenStore) Create(clip domain.PendingClip) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.purgeExpiredLocked(s.now())
 	if len(s.items) >= s.maxItems {
-		return "", ErrStoreFull
+		return "", domain.ErrStoreFull
 	}
 
 	code, err := generateToken()
@@ -75,7 +64,7 @@ func (s *TokenStore) Create(clip PendingClip) (string, error) {
 }
 
 // Consume atomically retrieves and deletes a valid non-expired token (single use).
-func (s *TokenStore) Consume(code string) (PendingClip, bool) {
+func (s *TokenStore) Consume(code string) (domain.PendingClip, bool) {
 	key := strings.ToUpper(strings.TrimSpace(code))
 
 	s.mu.Lock()
@@ -83,12 +72,12 @@ func (s *TokenStore) Consume(code string) (PendingClip, bool) {
 
 	clip, ok := s.items[key]
 	if !ok {
-		return PendingClip{}, false
+		return domain.PendingClip{}, false
 	}
 	delete(s.items, key)
 
 	if s.now().After(clip.ExpiresAt) {
-		return PendingClip{}, false
+		return domain.PendingClip{}, false
 	}
 	return clip, true
 }
