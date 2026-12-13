@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/domain"
 )
 
 // generateSyntheticVideo builds a tiny MP4 clip via ffmpeg lavfi so tests need zero binary fixtures in git.
@@ -69,8 +71,8 @@ func TestFFmpegProcessorNoAudioReturnsSentinel(t *testing.T) {
 	proc := NewFFmpegProcessor()
 
 	_, err := proc.Convert(context.Background(), silentVideo, 0, 2*time.Second)
-	if !errors.Is(err, ErrNoAudioTrack) {
-		t.Fatalf("Convert(silent) err = %v, want %v", err, ErrNoAudioTrack)
+	if !errors.Is(err, domain.ErrNoAudioTrack) {
+		t.Fatalf("Convert(silent) err = %v, want %v", err, domain.ErrNoAudioTrack)
 	}
 }
 
