@@ -21,6 +21,11 @@ func TestParseCommand(t *testing.T) {
 			want:  Command{Action: ActionNone},
 		},
 		{
+			name:  "web ui claim token",
+			input: "fig-7k3m9q",
+			want:  Command{Action: ActionClaimToken, Lang: LangPT, Token: "FIG-7K3M9Q"},
+		},
+		{
 			name:  "help command PT",
 			input: "!ajuda",
 			want:  Command{Action: ActionHelp, Lang: LangPT},

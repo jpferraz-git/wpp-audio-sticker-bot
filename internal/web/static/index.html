@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WhatsApp Audio Sticker Bot</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --accent: #22c55e; --text: #f8fafc; --muted: #94a3b8; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--text); padding: 1rem; }
+    .card { width: 100%; max-width: 480px; background: var(--card); border-radius: 16px; padding: 1.5rem; box-shadow: 0 20px 40px rgba(0,0,0,.35); }
+    h1 { margin: 0 0 .25rem; font-size: 1.35rem; }
+    p.sub { margin: 0 0 1.25rem; color: var(--muted); font-size: .9rem; }
+    label { display: block; font-size: .85rem; color: var(--muted); margin: .75rem 0 .25rem; }
+    input, select, button { width: 100%; padding: .65rem .75rem; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: var(--text); font-size: .95rem; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: .75rem; }
+    video { width: 100%; max-height: 220px; border-radius: 10px; margin-top: .75rem; display: none; background: #000; }
+    button { margin-top: 1rem; background: var(--accent); color: #052e16; font-weight: 700; border: none; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: wait; }
+    .result { margin-top: 1rem; padding: 1rem; border-radius: 10px; background: #0f172a; display: none; text-align: center; }
+    .code { font-size: 1.4rem; font-weight: 800; letter-spacing: .08em; margin: .5rem 0; color: var(--accent); }
+    a.wa-btn { display: inline-block; margin-top: .5rem; padding: .7rem 1.1rem; border-radius: 10px; background: #25d366; color: #052e16; font-weight: 700; text-decoration: none; }
+    .err { color: #f87171; font-size: .85rem; margin-top: .75rem; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>🔊 Figurinha com Áudio</h1>
+    <p class="sub">Envie um vídeo, escolha o trecho e receba a figurinha animada com som direto no seu WhatsApp.</p>
+
+    <form id="form">
+      <label for="video">Vídeo (MP4 / WebM / MOV)</label>
+      <input id="video" name="video" type="file" accept="video/*" required>
+      <video id="preview" controls></video>
+
+      <div class="row">
+        <div>
+          <label for="start">Início (segundos)</label>
+          <input id="start" name="start_sec" type="number" min="0" step="0.5" value="0" required>
+        </div>
+        <div>
+          <label for="end">Fim (segundos)</label>
+          <input id="end" name="end_sec" type="number" min="1" step="0.5" value="5" required>
+        </div>
+      </div>
+
+      <label for="lang">Idioma das respostas</label>
+      <select id="lang" name="lang">
+        <option value="pt">Português</option>
+        <option value="en">English</option>
+        <option value="es">Español</option>
+      </select>
+
+      <button id="submitBtn" type="submit">Gerar código para WhatsApp</button>
+      <div id="err" class="err"></div>
+    </form>
+
+    <section id="result" class="result">
+      <div>Envie este código para o bot no WhatsApp:</div>
+      <div id="code" class="code"></div>
+      <a id="waLink" class="wa-btn" target="_blank" rel="noopener">Abrir no WhatsApp</a>
+    </section>
+  </main>
+
+  <script>
+    const fileInput = document.getElementById('video');
+    const preview = document.getElementById('preview');
+    const form = document.getElementById('form');
+    const btn = document.getElementById('submitBtn');
+    const errBox = document.getElementById('err');
+    const resBox = document.getElementById('result');
+    const codeEl = document.getElementById('code');
+    const waLink = document.getElementById('waLink');
+
+    fileInput.addEventListener('change', () => {
+      const f = fileInput.files[0];
+      if (!f) return;
+      preview.src = URL.createObjectURL(f);
+      preview.style.display = 'block';
+    });
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      errBox.textContent = '';
+      resBox.style.display = 'none';
+      btn.disabled = true;
+      try {
+        const resp = await fetch('/api/upload', { method: 'POST', body: new FormData(form) });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || 'Erro ao enviar vídeo');
+        codeEl.textContent = data.code;
+        if (data.wa_url) {
+          waLink.href = data.wa_url;
+          waLink.style.display = 'inline-block';
+        } else {
+          waLink.style.display = 'none';
+        }
+        resBox.style.display = 'block';
+      } catch (err) {
+        errBox.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

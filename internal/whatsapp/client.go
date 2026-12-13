@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/media"
+	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/web"
 	"github.com/jpferraz-git/wpp-audio-sticker-bot/internal/worker"
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
@@ -17,6 +18,7 @@ import (
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite" // Pure-Go SQLite driver (CGO_ENABLED=0 compatible)
 )
@@ -31,6 +33,11 @@ type JobEnqueuer interface {
 	Enqueue(job worker.Job) error
 }
 
+// TokenConsumer claims single-use video clips uploaded via the Web UI.
+type TokenConsumer interface {
+	Consume(code string) (web.PendingClip, bool)
+}
+
 // Bot wraps a whatsmeow client, its SQLite session container, and the bounded media queue.
 type Bot struct {
 	client         *whatsmeow.Client
@@ -39,6 +46,7 @@ type Bot struct {
 	maxDurationSec int
 	maxVideoBytes  uint64
 	queue          JobEnqueuer
+	tokens         TokenConsumer
 }
 
 // NewBot opens the pure-Go SQLite session store (with WAL + busy_timeout) and prepares the WhatsApp client.
@@ -82,6 +90,11 @@ func (b *Bot) SetQueue(q JobEnqueuer) {
 	b.queue = q
 }
 
+// SetTokenStore attaches the single-use Web UI token store for wa.me claim codes.
+func (b *Bot) SetTokenStore(ts TokenConsumer) {
+	b.tokens = ts
+}
+
 // Connect authenticates via terminal QR code on first run, or reconnects using the stored session.
 func (b *Bot) Connect(ctx context.Context) error {
 	if b.client.Store.ID == nil {
@@ -121,43 +134,60 @@ func (b *Bot) Close() error {
 	return nil
 }
 
-// SendResult uploads and delivers the converted sticker back to the requester.
-// Phase 3 will upgrade this method to embed res.Opus via the native Protobuf 134->1->26->26 sound envelope.
+// SendResult uploads WebP + Ogg/Opus in parallel and delivers a native WhatsApp sound sticker.
 func (b *Bot) SendResult(ctx context.Context, job worker.Job, res media.Result) error {
 	chat, err := types.ParseJID(job.ChatID)
 	if err != nil {
 		return fmt.Errorf("parse chat jid %q: %w", job.ChatID, err)
 	}
 
-	uploadCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	uploadCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	uploaded, err := b.client.Upload(uploadCtx, res.WebP, whatsmeow.MediaImage)
-	if err != nil {
-		return fmt.Errorf("upload webp sticker: %w", err)
+	var (
+		webpUpload whatsmeow.UploadResponse
+		opusUpload whatsmeow.UploadResponse
+	)
+
+	g, gctx := errgroup.WithContext(uploadCtx)
+	g.Go(func() error {
+		up, err := b.client.Upload(gctx, res.WebP, whatsmeow.MediaImage)
+		if err != nil {
+			return fmt.Errorf("upload webp sticker: %w", err)
+		}
+		webpUpload = up
+		return nil
+	})
+	g.Go(func() error {
+		up, err := b.client.Upload(gctx, res.Opus, whatsmeow.MediaAudio)
+		if err != nil {
+			return fmt.Errorf("upload opus audio: %w", err)
+		}
+		opusUpload = up
+		return nil
+	})
+	if err := g.Wait(); err != nil {
+		return err
 	}
 
-	stickerMsg := &waE2E.StickerMessage{
-		URL:           proto.String(uploaded.URL),
-		DirectPath:    proto.String(uploaded.DirectPath),
-		MediaKey:      uploaded.MediaKey,
-		FileEncSHA256: uploaded.FileEncSHA256,
-		FileSHA256:    uploaded.FileSHA256,
-		FileLength:    proto.Uint64(uploaded.FileLength),
-		Mimetype:      proto.String("image/webp"),
-		Width:         proto.Uint32(512),
-		Height:        proto.Uint32(512),
-		IsAnimated:    proto.Bool(true),
+	sidecar := opusUpload.StreamingSidecar
+	if len(sidecar) == 0 {
+		sidecar, err = ComputeStreamingSidecar(res.Opus, opusUpload.MediaKey, opusUpload.FileEncSHA256)
+		if err != nil {
+			return fmt.Errorf("compute audio streaming sidecar: %w", err)
+		}
 	}
 
-	if _, err := b.client.SendMessage(uploadCtx, chat, &waE2E.Message{StickerMessage: stickerMsg}); err != nil {
-		return fmt.Errorf("send sticker message: %w", err)
+	msg := BuildSoundStickerMessage(webpUpload, opusUpload, res.DurationSec, sidecar)
+	if _, err := b.client.SendMessage(uploadCtx, chat, msg); err != nil {
+		return fmt.Errorf("send native sound sticker: %w", err)
 	}
 
-	b.logger.Info("sticker delivered",
+	b.logger.Info("native sound sticker delivered",
 		"sender", job.Sender,
 		"webp_bytes", len(res.WebP),
 		"opus_bytes", len(res.Opus),
+		"sidecar_bytes", len(sidecar),
 		"duration_sec", res.DurationSec,
 	)
 	return nil
@@ -208,7 +238,34 @@ func (b *Bot) handleMessage(msg *events.Message) {
 		b.replyText(msg.Info.Chat, formatHelpMessage(cmd.Lang, b.maxDurationSec))
 	case ActionSoundSticker:
 		b.handleSoundSticker(msg, cmd)
+	case ActionClaimToken:
+		b.handleClaimToken(msg, cmd.Token)
 	}
+}
+
+func (b *Bot) handleClaimToken(msg *events.Message, token string) {
+	if b.tokens == nil || b.queue == nil {
+		return
+	}
+	clip, ok := b.tokens.Consume(token)
+	if !ok {
+		b.replyText(msg.Info.Chat, "Código inválido ou expirado. Gere um novo código no site e envie novamente.")
+		return
+	}
+
+	job := worker.Job{
+		ChatID:     msg.Info.Chat.String(),
+		Sender:     msg.Info.Sender.User,
+		Lang:       clip.Lang,
+		VideoBytes: clip.VideoBytes,
+		Start:      clip.Start,
+		Duration:   clip.Duration,
+	}
+	if err := b.queue.Enqueue(job); err != nil {
+		b.replyText(msg.Info.Chat, formatQueueError(err, Lang(clip.Lang)))
+		return
+	}
+	b.logger.Info("web ui token claimed and enqueued", "sender", job.Sender, "token", token)
 }
 
 func (b *Bot) handleSoundSticker(msg *events.Message, cmd Command) {

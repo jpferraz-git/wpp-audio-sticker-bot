@@ -14,6 +14,8 @@ func TestLoad(t *testing.T) {
 		"BOT_WORKERS",
 		"BOT_RATE_LIMIT_PER_MIN",
 		"BOT_DB_PATH",
+		"BOT_HTTP_ADDR",
+		"BOT_PHONE_NUMBER",
 		"BOT_LOG_LEVEL",
 	}
 
@@ -31,6 +33,7 @@ func TestLoad(t *testing.T) {
 				Workers:         defaultWorkers,
 				RateLimitPerMin: defaultRateLimitPerMin,
 				DBPath:          defaultDBPath,
+				HTTPAddr:        defaultHTTPAddr,
 				LogLevel:        defaultLogLevel,
 			},
 		},
@@ -42,6 +45,8 @@ func TestLoad(t *testing.T) {
 				"BOT_WORKERS":            "8",
 				"BOT_RATE_LIMIT_PER_MIN": "12",
 				"BOT_DB_PATH":            "/tmp/custom.db",
+				"BOT_HTTP_ADDR":          "127.0.0.1:9090",
+				"BOT_PHONE_NUMBER":       "5511999999999",
 				"BOT_LOG_LEVEL":          "debug",
 			},
 			want: Config{
@@ -50,6 +55,8 @@ func TestLoad(t *testing.T) {
 				Workers:         8,
 				RateLimitPerMin: 12,
 				DBPath:          "/tmp/custom.db",
+				HTTPAddr:        "127.0.0.1:9090",
+				BotPhone:        "5511999999999",
 				LogLevel:        slog.LevelDebug,
 			},
 		},
@@ -64,6 +71,7 @@ func TestLoad(t *testing.T) {
 				Workers:         defaultWorkers,
 				RateLimitPerMin: defaultRateLimitPerMin,
 				DBPath:          defaultDBPath,
+				HTTPAddr:        defaultHTTPAddr,
 				LogLevel:        slog.LevelWarn,
 			},
 		},

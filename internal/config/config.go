@@ -16,6 +16,7 @@ const (
 	defaultWorkers         = 4
 	defaultRateLimitPerMin = 5
 	defaultDBPath          = "data/session.db"
+	defaultHTTPAddr        = ":8080"
 	defaultLogLevel        = slog.LevelInfo
 )
 
@@ -27,13 +28,15 @@ var (
 	ErrMissingDependency = errors.New("missing runtime dependency")
 )
 
-// Config holds runtime limits, paths, and logging settings loaded from environment variables.
+// Config holds runtime limits, paths, web server settings, and logging settings loaded from env vars.
 type Config struct {
 	MaxVideoMB      int
 	MaxDurationSec  int
 	Workers         int
 	RateLimitPerMin int
 	DBPath          string
+	HTTPAddr        string
+	BotPhone        string
 	LogLevel        slog.Level
 }
 
@@ -65,12 +68,21 @@ func Load() (Config, error) {
 		dbPath = strings.TrimSpace(raw)
 	}
 
+	httpAddr := defaultHTTPAddr
+	if raw, ok := os.LookupEnv("BOT_HTTP_ADDR"); ok {
+		httpAddr = strings.TrimSpace(raw)
+	}
+
+	botPhone := strings.TrimSpace(os.Getenv("BOT_PHONE_NUMBER"))
+
 	cfg := Config{
 		MaxVideoMB:      maxVideoMB,
 		MaxDurationSec:  maxDurationSec,
 		Workers:         workers,
 		RateLimitPerMin: rateLimitPerMin,
 		DBPath:          dbPath,
+		HTTPAddr:        httpAddr,
+		BotPhone:        botPhone,
 		LogLevel:        logLevel,
 	}
 

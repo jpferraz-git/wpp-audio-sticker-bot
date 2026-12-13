@@ -26,6 +26,7 @@ const (
 	ActionNone Action = iota
 	ActionSoundSticker
 	ActionHelp
+	ActionClaimToken
 )
 
 // Lang identifies the reply language inferred from the command alias.
@@ -45,14 +46,20 @@ type Command struct {
 	Duration time.Duration
 	HasRange bool
 	URL      string
+	Token    string
 }
 
-// ParseCommand parses commands in PT/EN/ES (e.g. "!som", "!sound", "!sonido", "!ajuda", "!help", "!ayuda").
-// Non-command messages return ActionNone with a nil error so the caller can ignore them.
+// ParseCommand parses commands in PT/EN/ES (e.g. "!som", "!sound", "!sonido", "!ajuda", "!help", "!ayuda")
+// as well as single-use Web UI claim tokens ("FIG-XXXXXX").
 func ParseCommand(raw string, maxDurationSec int) (Command, error) {
 	fields := strings.Fields(strings.TrimSpace(raw))
 	if len(fields) == 0 {
 		return Command{Action: ActionNone}, nil
+	}
+
+	firstUpper := strings.ToUpper(fields[0])
+	if strings.HasPrefix(firstUpper, "FIG-") && len(firstUpper) == 10 {
+		return Command{Action: ActionClaimToken, Lang: LangPT, Token: firstUpper}, nil
 	}
 
 	var (
