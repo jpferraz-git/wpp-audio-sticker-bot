@@ -18,3 +18,11 @@ coverage.html
 .DS_Store
 .vscode/
 .idea/
+
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
