@@ -199,8 +199,12 @@ func (b *Bot) handleEvent(evt any) {
 }
 
 func (b *Bot) handleMessage(msg *events.Message) {
-	// Fail-fast guards: prevent self-reply loops, group/status noise, and stale reconnect floods.
-	if msg.Info.IsFromMe || msg.Info.IsGroup || msg.Info.Chat.Server == types.BroadcastServer {
+	// Fail-fast guards: ignore group/status noise, outgoing messages to others, and stale reconnect floods.
+	// Allow Note-to-Self (IsFromMe in own chat) so single-number local testing works without reply loops.
+	if msg.Info.IsGroup || msg.Info.Chat.Server == types.BroadcastServer {
+		return
+	}
+	if msg.Info.IsFromMe && !b.isSelfChat(msg.Info.Chat) {
 		return
 	}
 	if time.Since(msg.Info.Timestamp) > maxMessageAge {
@@ -208,7 +212,8 @@ func (b *Bot) handleMessage(msg *events.Message) {
 		return
 	}
 
-	cmd, err := ParseCommand(extractText(msg.Message), b.maxDurationSec)
+	unwrapped := unwrapMessage(msg.Message)
+	cmd, err := ParseCommand(extractText(unwrapped), b.maxDurationSec)
 	if err != nil {
 		b.replyText(msg.Info.Chat, formatCommandError(err, cmd.Lang, b.maxDurationSec))
 		return
@@ -218,14 +223,28 @@ func (b *Bot) handleMessage(msg *events.Message) {
 	case domain.ActionHelp:
 		b.replyText(msg.Info.Chat, renderMsg(msgHelp, cmd.Lang, b.maxDurationSec))
 	case domain.ActionSoundSticker:
-		b.handleSoundSticker(msg, cmd)
+		b.handleSoundSticker(msg, unwrapped, cmd)
 	case domain.ActionClaimToken:
 		b.handleClaimToken(msg, cmd.Token)
 	}
 }
 
-func (b *Bot) handleSoundSticker(msg *events.Message, cmd domain.Command) {
-	videoMsg := msg.Message.GetVideoMessage()
+func (b *Bot) isSelfChat(chat types.JID) bool {
+	if b.client == nil || b.client.Store == nil {
+		return false
+	}
+	target := chat.ToNonAD()
+	if b.client.Store.ID != nil && target == b.client.Store.ID.ToNonAD() {
+		return true
+	}
+	if !b.client.Store.LID.IsEmpty() && target == b.client.Store.LID.ToNonAD() {
+		return true
+	}
+	return false
+}
+
+func (b *Bot) handleSoundSticker(msg *events.Message, unwrapped *waE2E.Message, cmd domain.Command) {
+	videoMsg := unwrapped.GetVideoMessage()
 	if videoMsg == nil {
 		b.replyText(msg.Info.Chat, renderMsg(msgMissingVideo, cmd.Lang))
 		return
@@ -306,6 +325,24 @@ func (b *Bot) replyText(chat types.JID, text string) {
 	if err != nil {
 		b.logger.Error("failed to send whatsapp reply", "chat", chat.String(), "error", err)
 	}
+}
+
+func unwrapMessage(m *waE2E.Message) *waE2E.Message {
+	for m != nil {
+		switch {
+		case m.GetEphemeralMessage() != nil:
+			m = m.GetEphemeralMessage().GetMessage()
+		case m.GetViewOnceMessage() != nil:
+			m = m.GetViewOnceMessage().GetMessage()
+		case m.GetViewOnceMessageV2() != nil:
+			m = m.GetViewOnceMessageV2().GetMessage()
+		case m.GetDeviceSentMessage() != nil:
+			m = m.GetDeviceSentMessage().GetMessage()
+		default:
+			return m
+		}
+	}
+	return nil
 }
 
 func extractText(m *waE2E.Message) string {
