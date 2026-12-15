@@ -1,0 +1,24 @@
+#cloud-config
+package_update: true
+packages:
+  - docker.io
+  - git
+
+runcmd:
+  - systemctl enable --now docker
+  - mkdir -p /opt/bot-data
+  - chown -R 10001:10001 /opt/bot-data
+  - git clone --depth 1 ${repo_url} /opt/wpp-audio-sticker-bot
+  - docker build -t wpp-audio-sticker-bot:latest /opt/wpp-audio-sticker-bot
+  - >-
+    docker run -d --name wpp-bot --restart unless-stopped
+    -p 127.0.0.1:8080:8080
+    -v /opt/bot-data:/data
+    -e BOT_PHONE_NUMBER=${bot_phone_number}
+    wpp-audio-sticker-bot:latest
+%{ if cloudflare_tunnel_token != "" ~}
+  - >-
+    docker run -d --name cloudflared --restart unless-stopped
+    --network host
+    cloudflare/cloudflared:latest tunnel --no-autoupdate run --token ${cloudflare_tunnel_token}
+%{ endif ~}

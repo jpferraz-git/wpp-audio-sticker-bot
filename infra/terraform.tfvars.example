@@ -1,0 +1,17 @@
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "brazilsouth"
+
+# Standard_B2s (2 vCPU / 4 GB) builda rápido (~US$ 0.04/h); Standard_B1s entra no Free Tier
+vm_size = "Standard_B2s"
+
+# Recomendado restringir ao seu IP público: curl -s ifconfig.me -> "SEU_IP/32"
+ssh_allowed_cidr = "*"
+
+# Caminho da sua chave SSH pública
+ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+
+# Número do bot (só dígitos) para o botão wa.me da Web UI
+bot_phone_number = "5511999999999"
+
+# Opcional: token do Cloudflare Tunnel apontando para http://127.0.0.1:8080
+cloudflare_tunnel_token = ""
